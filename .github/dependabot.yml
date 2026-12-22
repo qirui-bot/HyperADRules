@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # 自动监控 GitHub Actions 的版本更新
+  - package-ecosystem: "github-actions"
+    directory: "/" # 扫描 .github/workflows 目录
+    schedule:
+      interval: "weekly" # 每周检查一次是否有新版本
+    labels:
+      - "dependencies"
+      - "github-actions"
+    # 限制同时打开的 PR 数量，避免刷屏
+    open-pull-requests-limit: 10
