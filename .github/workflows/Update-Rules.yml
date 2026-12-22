@@ -26,7 +26,7 @@ jobs:
       PYPY_GC_NURSERY: 32m
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
         with:
           # 调用你在 Secrets 中配置的 Token，确保有拉取和推送权限
           token: ${{ secrets.TOKENS }}
