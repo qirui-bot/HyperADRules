@@ -1,0 +1,8 @@
+tmp/
+upstream_cache/
+*.tmp
+*.clean.tmp
+__pycache__/
+*.pyc
+.venv/
+exclude_cache/
