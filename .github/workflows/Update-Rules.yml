@@ -95,7 +95,7 @@ jobs:
       # 确保自定义规则参与后续死链检查、去重、统计和 README 更新。
       - name: Setup Python for custom rules injection
         if: env.SKIP_BUILD != 'true'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ steps.pypy.outputs.version }}   # 【本次修改】原 '3.x'：始终使用最新稳定版 PyPy
 
