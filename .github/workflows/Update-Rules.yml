@@ -1,0 +1,210 @@
+name: Update Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 从 1:42 开始每 3 小时运行一次
+    - cron: '42 1-22/3 * * *'
+
+# 【优化 1】增加并发控制：防止定时任务和手动点击同时运行导致 Git 冲突崩溃
+concurrency:
+  group: update-rules-group
+  cancel-in-progress: true
+
+# 【优化 2】全局权限声明：解决 403 Permission denied 和删除记录报错
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60          # ← 新增这一行（同上）
+    # 【方案④】加大 PyPy 新生代，减少百万级字符串循环里的 minor GC 次数。
+    # 仅 PyPy 进程会读取该环境变量，bash/git/CPython 步骤自动忽略；
+    # 不改任何 .py、不改任何逻辑、零正确性风险；收益为"免费的小尝试"，不保证明显。
+    env:
+      PYPY_GC_NURSERY: 32m
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # 调用你在 Secrets 中配置的 Token，确保有拉取和推送权限
+          token: ${{ secrets.TOKENS }}
+          fetch-depth: 1
+
+      # ================= 【新增：正文缓存（走 actions/cache，不入 git）】 =================
+      # 304 命中时 cond_fetch 从 upstream_cache/<sha>.gz 复用旧正文，避免重建时再 GET 一次。
+      # key 基于 http_state.json 的 hash；不命中时 restore-keys 前缀匹配最近一次缓存。
+      - name: Cache upstream content
+        uses: actions/cache@v6
+        with:
+          path: upstream_cache
+          key: upstream-content-${{ hashFiles('http_state.json') }}
+          restore-keys: upstream-content-
+      # =================================================================================
+
+      # ================= 【新增：剔除源正文缓存（走 actions/cache，不入 git）】 =================
+      # 304 命中时 custom_rules_injector 从 exclude_cache/<sha>.gz 复用旧正文，避免每轮全量重下。
+      # key 基于 exclude_state.json 的 hash；不命中时 restore-keys 前缀匹配最近一次缓存。
+      - name: Cache exclude content
+        uses: actions/cache@v6
+        with:
+          path: exclude_cache
+          key: exclude-content-${{ hashFiles('exclude_state.json') }}
+          restore-keys: exclude-content-
+      # =================================================================================
+
+      - name: Update Rules
+        run: |
+          # 执行原有的 Bash 脚本，下载并初步合并规则
+          bash ./data/script/update-rules.sh
+
+      # ================= 【本次修改：自动解析最新稳定版 PyPy】 =================
+      # 从 PyPy 官方 manifest 解析最新稳定版（如 pypy3.12-v8.1.1），供下一步使用；
+      # 解析失败自动兜底 pypy3.11（runner 预装缓存），不中断流水线。
+      - name: Resolve latest stable PyPy3
+        if: env.SKIP_BUILD != 'true'
+        id: pypy
+        run: |
+          V=$(curl -fsSL --retry 3 --max-time 30 https://downloads.python.org/pypy/versions.json | python3 -c '
+          import sys, json
+          rs = [r for r in json.load(sys.stdin) if r.get("stable") and r["python_version"].startswith("3.")]
+          k = lambda r: (tuple(map(int, r["python_version"].split(".")[:2])), tuple(map(int, r["pypy_version"].split(".")[:3])))
+          b = max(rs, key=k)
+          print("pypy%s-v%s" % (".".join(b["python_version"].split(".")[:2]), b["pypy_version"]))
+          ') || true
+          echo "version=${V:-pypy3.11}" >> "$GITHUB_OUTPUT"
+          echo "Using PyPy: ${V:-pypy3.11 (fallback)}"
+      # =====================================================================
+
+      # ================= 【新增：引入 Rust 编写的 uv 包管理器】 =================
+      # 若 GitHub Cache 服务报 400/503，
+      # uv 会自动降级为直接下载（仅多花 1-2 秒），确保 CI 绝不因此报错中断。
+      - name: Install uv
+        if: env.SKIP_BUILD != 'true'
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "latest"               # 自动安装最新稳定版 uv
+          enable-cache: true
+          cache-dependency-glob: "data/requirements.txt"
+      # ============================================================================
+
+      # ================= 【新增步骤：自定义规则注入】 =================
+      # 原 custom_inject.yml 的逻辑被内嵌到这里。
+      # 放在 update-rules.sh 之后、死链检查之前，
+      # 确保自定义规则参与后续死链检查、去重、统计和 README 更新。
+      - name: Setup Python for custom rules injection
+        if: env.SKIP_BUILD != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.pypy.outputs.version }}   # 【本次修改】原 '3.x'：始终使用最新稳定版 PyPy
+
+      - name: Install dependencies
+        if: env.SKIP_BUILD != 'true'
+        run: |
+          uv pip install --system -r data/requirements.txt
+
+      - name: Inject custom rules
+        if: env.SKIP_BUILD != 'true'
+        continue-on-error: true
+        run: |
+          # 如果仓库根目录存在 custom_rules_injector.py，则执行注入
+          if [ -f "custom_rules_injector.py" ]; then
+            echo "开始注入自定义规则"
+            python custom_rules_injector.py
+          else
+            echo "未找到 custom_rules_injector.py，跳过自定义规则注入"
+          fi
+
+          # 注意：这里不要单独 git commit / git push。
+          # 自定义规则写入 rules.txt / dns.txt / allow.txt 等文件后，
+          # 会交给后续 Dead Link Check & Visualization 统一清洗，
+          # 最后由原来的 Git push 步骤统一提交。
+      # =================================================================
+
+      # ================= 【原有步骤】 =================
+      # 【核心】死链检查、去重与可视化体检
+      # 此时 custom_rules_injector.py 已经将自定义规则写入规则文件，
+      # 所以自定义规则会一起参与死链检查和去重。
+      - name: Dead Link Check & Visualization
+        if: env.SKIP_BUILD != 'true'
+        run: |
+          # 执行可视化与清洗脚本
+          # 【最小化优化】该脚本现在会同时完成：
+          # 1. 死链检查、去重、通配符吸收、规则文件重写；
+          # 2. README.md 统计更新；
+          # 3. heartbeat.txt 更新。
+          python ./data/python/visualize_and_clean.py
+
+      # 【已删除】原 Update ReadMe 步骤
+      # 原因：clean-readme.sh 的功能已经合并进 visualize_and_clean.py，
+      #       无需再由 Bash 单独调用。
+
+      # 【优化 3】解决 Git 仓库体积“无限膨胀”问题
+      - name: Git push assets to Github
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+
+          # ====================================================================
+          # 【方案 C：保活合并】更新 heartbeat.txt，替代独立的 keep_alive 工作流
+          # 目的：每次主工作流 push 时顺手刷新仓库活跃度，避免因连续 60 天无活动
+          #       导致 GitHub 自动禁用 schedule 触发。
+          # ====================================================================
+          export TZ='Asia/Shanghai'
+          CURRENT_TIME=$(date '+%Y-%m-%d %H:%M:%S %Z')
+          echo "💓 更新心跳文件 (北京时间): $CURRENT_TIME"
+          echo "Last heartbeat (Beijing Time): $CURRENT_TIME" > heartbeat.txt
+
+          # --all 会自动将 heartbeat.txt、新生成的压缩缓存文件 dns_cache.json.gz
+          # 以及自定义规则注入后产生的所有规则文件变更一并加入提交
+          git add --all
+
+          # 检查是否有文件更改，避免空 commit 导致报错。
+          # 注意：由于 heartbeat.txt 每次内容必定变化，此处判断必定非空，
+          #       保留仅为防御未来移除 heartbeat 逻辑后的场景。
+          if ! git diff --staged --quiet; then
+            # 核心优化：使用 --amend 覆盖上一次的 commit 记录
+            # 这样你的仓库历史永远只有 1 条提交记录，彻底杜绝仓库体积无限膨胀！
+            git commit --amend -m "Updated at $(TZ=UTC-8 date +'%Y-%m-%d %H:%M:%S')（北京时间）"
+
+            # ====================================================================
+            # 【新增：带指数退避的 push 重试逻辑】
+            # 目的：GitHub 偶发 "Internal Server Error"（500）、网络抖动或
+            #       大推送处理超时时，自动重试 push，避免整个工作流因瞬态故障失败。
+            #
+            # 为什么这里不做 git pull --rebase？
+            # 因为本仓库用 --amend + 强制推送（-f）覆盖远程，历史永远只有 1 条。
+            # 若执行 pull --rebase，会把远程旧提交拉回来，破坏单提交历史，
+            # 还可能产生冲突。所以 commit 只做一次，push 原地重试即可。
+            #
+            # 退避策略：2s → 4s → 8s → 16s，共 5 次尝试。
+            # ====================================================================
+            MAX_ATTEMPTS=5
+            DELAY=2
+            for i in $(seq 1 $MAX_ATTEMPTS); do
+              echo "🚀 Push attempt $i/$MAX_ATTEMPTS..."
+              if git push -u origin HEAD:master -f; then
+                echo "✅ Push succeeded on attempt $i."
+                exit 0
+              fi
+              if [ $i -eq $MAX_ATTEMPTS ]; then
+                echo "❌ Push failed after $MAX_ATTEMPTS attempts."
+                exit 1
+              fi
+              echo "⚠️ Push failed. Retrying in ${DELAY}s..."
+              sleep $DELAY
+              DELAY=$((DELAY * 2))
+            done
+          else
+            echo "✅ 规则无变化，跳过提交"
+          fi
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@main
+        with:
+          token: ${{ secrets.TOKENS }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 0
